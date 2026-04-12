@@ -1,11 +1,11 @@
-import { Env, OpenAIChatRequest } from './types';
+import { Env, OpenAIChatRequest, OpenAIMessage } from './types';
 import { Router } from './router';
 import { ProxyError, createErrorResponse } from './utils/error-handler';
 
 const CORS_HEADERS: Record<string, string> = {
   'Access-Control-Allow-Origin': '*',
   'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
-  'Access-Control-Allow-Headers': 'Content-Type, Authorization',
+  'Access-Control-Allow-Headers': 'Content-Type, Authorization, x-api-key, anthropic-version, anthropic-beta',
   'Access-Control-Max-Age': '86400',
 };
 
@@ -42,12 +42,20 @@ export default {
         throw new ProxyError('Unauthorized', 401, 'invalid_auth');
       }
 
-      // Chat completions — POST only
+      // Chat completions — POST only (OpenAI format)
       if (
         request.method === 'POST' &&
         (path === '/' || path === '/v1/chat/completions' || path === '/chat/completions')
       ) {
         return handleChatCompletion(request, env);
+      }
+
+      // Messages — POST only (Anthropic format)
+      if (
+        request.method === 'POST' &&
+        (path === '/v1/messages' || path === '/messages')
+      ) {
+        return handleAnthropicCompletion(request, env);
       }
 
       throw new ProxyError('Not found', 404);
@@ -95,6 +103,76 @@ async function handleChatCompletion(request: Request, env: Env): Promise<Respons
   }
 
   return json(response.response);
+}
+
+async function handleAnthropicCompletion(request: Request, env: Env): Promise<Response> {
+  const body = await request.json() as any;
+
+  if (!body.messages || !Array.isArray(body.messages)) {
+    throw new ProxyError('Invalid request: messages array is required', 400);
+  }
+  if (!body.model) {
+    throw new ProxyError('Invalid request: model is required', 400);
+  }
+
+  console.log(`[Worker] Anthropic request model=${body.model} stream=${body.stream || false}`);
+
+  // Convert Anthropic request to OpenAI format internally
+  const openaiRequest: OpenAIChatRequest = {
+    model: body.model,
+    messages: body.messages.map((msg: any) => ({
+      role: msg.role as OpenAIMessage['role'],
+      content: typeof msg.content === 'string' ? msg.content : JSON.stringify(msg.content),
+    })) as OpenAIMessage[],
+    temperature: body.temperature,
+    max_tokens: body.max_tokens,
+    stream: body.stream || false,
+    top_p: body.top_p,
+  };
+
+  const router = new Router(env);
+  const response = await router.executeWithFallback(openaiRequest);
+
+  if (!response.success) {
+    throw new ProxyError(response.error || 'All providers failed', response.statusCode || 500);
+  }
+
+  if (response.stream) {
+    return new Response(response.stream, {
+      headers: {
+        'Content-Type': 'text/event-stream',
+        'Cache-Control': 'no-cache',
+        Connection: 'keep-alive',
+        ...CORS_HEADERS,
+      },
+    });
+  }
+
+  // Convert OpenAI response to Anthropic format
+  const openaiResp = response.response!;
+  const message = openaiResp.choices[0]?.message;
+
+  const stopReason =
+    openaiResp.choices[0]?.finish_reason === 'stop' ? 'end_turn' : 'max_tokens';
+
+  return json({
+    id: openaiResp.id,
+    type: 'message',
+    role: 'assistant',
+    content: [
+      {
+        type: 'text',
+        text: message?.content || '',
+      },
+    ],
+    model: openaiResp.model,
+    stop_reason: stopReason,
+    stop_sequence: null,
+    usage: {
+      input_tokens: openaiResp.usage?.prompt_tokens || 0,
+      output_tokens: openaiResp.usage?.completion_tokens || 0,
+    },
+  });
 }
 
 function json(data: unknown, status = 200): Response {
